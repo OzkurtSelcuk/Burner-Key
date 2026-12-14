@@ -1738,3 +1738,50 @@ body.is-resizing * {
   color: var(--mute);
   cursor: default;
 }
+
+/* ---------- Admin login ---------- */
+.login-gate {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: var(--gap);
+  background: var(--bg);
+}
+.login-gate[hidden],
+.logout-cell[hidden] {
+  display: none;
+}
+.login-box {
+  display: grid;
+  gap: 12px;
+  width: min(360px, 100%);
+  padding: 24px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  color: var(--fg);
+}
+.login-box h2 {
+  margin: 0;
+  font-size: 18px;
+}
+.login-error {
+  margin: 0;
+  color: var(--red);
+}
+.login-submit {
+  padding: 10px;
+  background: var(--fill);
+  color: var(--on-fill);
+  border: 1px solid var(--line);
+  font: inherit;
+  cursor: pointer;
+}
+.logout-cell {
+  border-width: 0 1px;
+  border-style: solid;
+  border-color: var(--line);
+  background: transparent;
+  cursor: pointer;
+}

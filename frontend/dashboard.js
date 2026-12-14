@@ -7,7 +7,7 @@
 import {
   createKey,
   createMasterKey,
-  fetchHealth,
+  API_BASE,
   fetchKeys,
   fetchLogs,
   fetchMasterKeys,
@@ -72,7 +72,7 @@ const state = {
   liveVault: "new", // "new" = key typed into the form, otherwise a saved master key id
   vaults: [],
   providers: [],
-  publicUrl: "http://127.0.0.1:8000",
+  publicUrl: API_BASE || window.location.origin,
 };
 
 const rowSigs = new Map();
@@ -961,7 +961,7 @@ export async function initDashboard() {
   }
 
   function getCleanPublicUrl() {
-    return String(state.publicUrl || "http://127.0.0.1:8000").replace(/\/+$/, "");
+    return String(state.publicUrl).replace(/\/+$/, "");
   }
 
   function syncPublicUrlUI() {
@@ -984,8 +984,8 @@ export async function initDashboard() {
           : base;
       }
       tunnelBtn.title = isHttps
-        ? `Canlı HTTPS Tüneli: ${base} (kopyalamak için tıkla)`
-        : `Yerel Proxy: ${base} (tünel bekleniyor · kopyalamak için tıkla)`;
+        ? `HTTPS Proxy: ${base} (kopyalamak için tıkla)`
+        : `Yerel Proxy: ${base} (kopyalamak için tıkla)`;
     }
   }
 
@@ -1009,16 +1009,9 @@ export async function initDashboard() {
 
   async function refresh() {
     try {
-      const [keys, logs, health] = await Promise.all([
-        fetchKeys(),
-        fetchLogs(30),
-        fetchHealth().catch(() => null),
-      ]);
+      const [keys, logs] = await Promise.all([fetchKeys(), fetchLogs(30)]);
       state.keys = keys;
       pruneRawKeys(keys);
-      if (health?.public_url) {
-        state.publicUrl = health.public_url;
-      }
       syncPublicUrlUI();
       renderKeys();
       renderLogs(logs);

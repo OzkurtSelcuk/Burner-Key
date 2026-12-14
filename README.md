@@ -118,7 +118,7 @@ Ana klasördeki **`start.bat`** dosyasına çift tıklayın:
 cd backend
 python -m venv .venv
 .\.venv\Scripts\pip install -r requirements.txt
-copy .env.example .env
+copy ..\.env.example ..\.env
 ```
 
 ```bash
@@ -127,8 +127,10 @@ cd backend
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env
+cp ../.env.example ../.env
 ```
+
+`.env` içinde `BURNER_ADMIN_SECRET` (uzun, rastgele bir değer; örnekteki metin reddedilir) ve `BURNER_ENCRYPTION_KEY` doldurulmadan sunucu açılmaz. Panel açılışta bu secret'ı sorar; `/admin/*` uçları oturum çerezi veya `Authorization: Bearer <secret>` olmadan `401` döner.
 
 **2. Sunucuları Başlatın (2 Ayrı Terminal, `backend/` içinden):**
 ```powershell
