@@ -59,8 +59,8 @@ if ".venv/bin/python" -c "import sys; raise SystemExit(0 if sys.version_info < (
   fi
 fi
 
-if [ ! -f "$ROOT_DIR/.env" ] && [ ! -f "$BACKEND_DIR/.env" ] && [ -f "$ROOT_DIR/.env.example" ]; then
-  ".venv/bin/python" -c "import pathlib, secrets; from cryptography.fernet import Fernet; root = pathlib.Path('$ROOT_DIR'); text = (root / '.env.example').read_text(encoding='utf-8'); adm = secrets.token_urlsafe(24); fkey = Fernet.generate_key().decode(); text = text.replace('BURNER_ADMIN_SECRET=change-me-to-a-long-random-secret', f'BURNER_ADMIN_SECRET={adm}').replace('BURNER_ENCRYPTION_KEY=', f'BURNER_ENCRYPTION_KEY={fkey}').replace('BURNER_ENABLE_MOCK_VAULT=false', 'BURNER_ENABLE_MOCK_VAULT=true'); (root / '.env').write_text(text, encoding='utf-8'); print(f'[KURULUM] .env olusturuldu. BURNER_ADMIN_SECRET={adm}')"
+if [ ! -f "$ROOT_DIR/.env" ] && [ -f "$ROOT_DIR/.env.example" ]; then
+  ".venv/bin/python" -c "import pathlib, secrets; from cryptography.fernet import Fernet; root = pathlib.Path.cwd().parent; sk = root / 'backend' / '.secret.key'; raw = sk.read_text(encoding='utf-8').strip() if sk.exists() else ''; fkey = ''; exec('try:\n Fernet(raw.encode())\n fkey = raw\nexcept Exception:\n fkey = Fernet.generate_key().decode()'); adm = secrets.token_urlsafe(24); text = (root / '.env.example').read_text(encoding='utf-8').replace('BURNER_ADMIN_SECRET=change-me-to-a-long-random-secret', f'BURNER_ADMIN_SECRET={adm}').replace('BURNER_ENCRYPTION_KEY=', f'BURNER_ENCRYPTION_KEY={fkey}').replace('BURNER_ENABLE_MOCK_VAULT=false', 'BURNER_ENABLE_MOCK_VAULT=true'); (root / '.env').write_text(text, encoding='utf-8'); print(f'[KURULUM] .env olusturuldu. BURNER_ADMIN_SECRET={adm}')"
 fi
 
 FAKE_PID=""
