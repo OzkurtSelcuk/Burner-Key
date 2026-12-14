@@ -15,6 +15,10 @@ ROOT_DIR = BACKEND_DIR.parent
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off", ""}
+# Published in .env.example, so anyone can guess it.
+_PLACEHOLDER_ADMIN_SECRET = "change-me-to-a-long-random-secret"
+_DEFAULT_SESSION_TTL_SECONDS = 12 * 60 * 60
+_MAX_SESSION_TTL_SECONDS = 30 * 24 * 60 * 60
 
 
 class ConfigError(ValueError):
@@ -37,6 +41,7 @@ class Settings:
     cookie_secure: bool = False
     login_rate_limit_max: int = 5
     login_rate_limit_window_seconds: int = 60
+    session_ttl_seconds: int = _DEFAULT_SESSION_TTL_SECONDS
 
     @property
     def fernet(self) -> Fernet:
@@ -72,6 +77,21 @@ def _parse_port(raw: str | None) -> int:
     return port
 
 
+def _parse_session_ttl(raw: str | None) -> int:
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return _DEFAULT_SESSION_TTL_SECONDS
+    try:
+        ttl = int(cleaned)
+    except ValueError as exc:
+        raise ConfigError("BURNER_SESSION_TTL_SECONDS must be an integer.") from exc
+    if not (1 <= ttl <= _MAX_SESSION_TTL_SECONDS):
+        raise ConfigError(
+            f"BURNER_SESSION_TTL_SECONDS must be between 1 and {_MAX_SESSION_TTL_SECONDS}."
+        )
+    return ttl
+
+
 def _parse_cors_origins(raw: str | None, port: int) -> tuple[str, ...]:
     if raw is None or not raw.strip():
         return (
@@ -95,6 +115,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     admin_secret = (source.get("BURNER_ADMIN_SECRET") or "").strip()
     if not admin_secret:
         raise ConfigError("BURNER_ADMIN_SECRET is required and cannot be empty.")
+    if admin_secret == _PLACEHOLDER_ADMIN_SECRET:
+        raise ConfigError("BURNER_ADMIN_SECRET is still the .env.example placeholder; change it.")
 
     encryption_key = (source.get("BURNER_ENCRYPTION_KEY") or "").strip()
     if not encryption_key:
@@ -142,6 +164,7 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
         enable_mock_vault=enable_mock_vault,
         mock_upstream_url=mock_upstream_url,
         cookie_secure=cookie_secure,
+        session_ttl_seconds=_parse_session_ttl(source.get("BURNER_SESSION_TTL_SECONDS")),
     )
 
 

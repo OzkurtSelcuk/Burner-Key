@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -11,9 +14,21 @@ import pytest
 from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 
+from auth import (
+    SESSION_COOKIE_NAME,
+    LoginRateLimiter,
+    create_session_token,
+    verify_session_token,
+)
 from config import ConfigError, Settings, load_settings
 from keys import get_db
 from main import create_app
+from security import (
+    error_response,
+    generate_burner_key,
+    hash_burner_key,
+    verify_burner_key_hash,
+)
 
 
 def _make_settings(
@@ -232,3 +247,108 @@ def test_existing_proxy_mock_flow_intact(tmp_path: Path) -> None:
         logs_res = client.get("/admin/logs", headers=auth_headers)
         assert logs_res.status_code == 200
         assert logs_res.json()[0]["status_code"] == 200
+
+
+def test_bearer_failures_are_limited_and_shared_with_login(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path, login_rate_limit_max=3)
+    good = {"Authorization": f"Bearer {settings.admin_secret}"}
+    bad = {"Authorization": "Bearer wrong"}
+    with TestClient(create_app(settings)) as client:
+        assert client.post("/admin/auth/login", json={"secret": "wrong"}).status_code == 401
+        assert client.get("/admin/keys", headers=bad).status_code == 401
+        assert client.get("/admin/keys", headers=bad).status_code == 401
+
+        blocked = client.get("/admin/keys", headers=good)
+        assert blocked.status_code == 429
+        assert int(blocked.headers["retry-after"]) >= 1
+        login = client.post("/admin/auth/login", json={"secret": settings.admin_secret})
+        assert login.status_code == 429
+
+
+def test_valid_cookie_session_is_not_affected_by_the_limit(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path, login_rate_limit_max=1)
+    with TestClient(create_app(settings)) as client:
+        client.post("/admin/auth/login", json={"secret": settings.admin_secret})
+        bad = {"Authorization": "Bearer wrong"}
+        assert client.get("/admin/keys", headers=bad).status_code == 401
+        assert client.get("/admin/keys", headers=bad).status_code == 429
+        assert client.get("/admin/keys").status_code == 200
+
+
+def test_rate_limiter_holds_under_parallel_attempts() -> None:
+    limiter = LoginRateLimiter(max_attempts=5, window_seconds=60)
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        results = list(pool.map(lambda _: limiter.register_attempt("ip", False), range(200)))
+    assert results.count(None) == 5
+
+
+def test_session_cookie_expires(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _make_settings(tmp_path)
+    with TestClient(create_app(settings)) as client:
+        res = client.post("/admin/auth/login", json={"secret": settings.admin_secret})
+        cookie = res.headers["set-cookie"].lower()
+        assert f"max-age={settings.session_ttl_seconds}" in cookie
+        assert "httponly" in cookie and "samesite=lax" in cookie
+        assert client.get("/admin/auth/me").status_code == 200
+
+        later = time.time() + settings.session_ttl_seconds + 1
+        monkeypatch.setattr("auth.time.time", lambda: later)
+        assert client.get("/admin/auth/me").status_code == 401
+
+
+def test_session_token_rejects_tampering() -> None:
+    token = create_session_token("secret", 60)
+    expires, nonce, signature = token.split(".")
+    assert verify_session_token(token, "secret")
+    assert not verify_session_token(token, "other-secret")
+    assert not verify_session_token(f"{int(expires) + 999}.{nonce}.{signature}", "secret")
+    for junk in ("", ".", "abc", "1.2.ş", "a" * 64):
+        assert not verify_session_token(junk, "secret")
+    assert create_session_token("secret", 60) != token
+
+
+def test_old_static_session_cookie_is_rejected(tmp_path: Path) -> None:
+    with TestClient(create_app(_make_settings(tmp_path))) as client:
+        client.cookies.set(SESSION_COOKIE_NAME, "0" * 64)
+        assert client.get("/admin/auth/me").status_code == 401
+
+
+def test_session_ttl_config() -> None:
+    env = {
+        "BURNER_ADMIN_SECRET": "secret",
+        "BURNER_ENCRYPTION_KEY": Fernet.generate_key().decode(),
+    }
+    assert load_settings(env).session_ttl_seconds == 43200
+    assert load_settings({**env, "BURNER_SESSION_TTL_SECONDS": "600"}).session_ttl_seconds == 600
+    for bad in ("0", "-5", "abc", "99999999"):
+        with pytest.raises(ConfigError, match="BURNER_SESSION_TTL_SECONDS"):
+            load_settings({**env, "BURNER_SESSION_TTL_SECONDS": bad})
+
+
+def test_burner_key_helpers() -> None:
+    raw, digest, preview = generate_burner_key()
+    assert raw.startswith("bk_live_") and len(raw) == 40
+    assert digest == hashlib.sha256(raw.encode()).hexdigest() == hash_burner_key(raw)
+    assert preview == f"bk_live_{raw[8:12]}...{raw[-4:]}"
+    assert verify_burner_key_hash(raw, digest)
+    assert not verify_burner_key_hash(raw + "x", digest)
+    assert not verify_burner_key_hash(raw, "ş")
+    assert generate_burner_key()[0] != raw
+
+
+def test_error_response_is_redacted() -> None:
+    res = error_response(
+        502,
+        "api_error",
+        "Upstream https://10.0.0.5:11434/v1?key=abc failed for sk-ant-abc123456789",
+        request_id="req-1",
+    )
+    assert res.status_code == 502
+    assert json.loads(res.body) == {
+        "error": {
+            "code": "api_error",
+            "message": "Upstream [redacted-url] failed for [redacted]",
+            "request_id": "req-1",
+        }
+    }
+    assert "request_id" not in json.loads(error_response(400, "bad_request", "no").body)["error"]

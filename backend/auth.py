@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import math
 import secrets
+import threading
 import time
 from collections import deque
 
@@ -15,7 +16,7 @@ from pydantic import BaseModel, Field
 from config import Settings, get_settings
 
 SESSION_COOKIE_NAME = "burner_admin_session"
-_SESSION_PURPOSE = b"burner-key-admin-session-v1"
+_SESSION_PURPOSE = b"burner-key-admin-session-v2"
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
 router = APIRouter(prefix="/admin/auth", tags=["admin-auth"])
@@ -43,9 +44,30 @@ def error_payload(code: str, message: str) -> dict[str, dict[str, str]]:
     return {"error": {"code": code, "message": message}}
 
 
-def derive_session_token(admin_secret: str) -> str:
-    """Derive deterministic session cookie token from admin secret via HMAC-SHA256."""
-    return hmac.new(admin_secret.encode("utf-8"), _SESSION_PURPOSE, hashlib.sha256).hexdigest()
+def _secrets_match(candidate: str, expected: str) -> bool:
+    """Constant-time comparison that also accepts non-ASCII input."""
+    return secrets.compare_digest(
+        candidate.encode("utf-8", "surrogatepass"), expected.encode("utf-8", "surrogatepass")
+    )
+
+
+def _sign_session(admin_secret: str, payload: str) -> str:
+    message = _SESSION_PURPOSE + b"." + payload.encode("utf-8", "surrogatepass")
+    return hmac.new(admin_secret.encode("utf-8"), message, hashlib.sha256).hexdigest()
+
+
+def create_session_token(admin_secret: str, ttl_seconds: int) -> str:
+    """Return a signed `<expires>.<nonce>.<signature>` session token."""
+    payload = f"{int(time.time()) + ttl_seconds}.{secrets.token_urlsafe(16)}"
+    return f"{payload}.{_sign_session(admin_secret, payload)}"
+
+
+def verify_session_token(token: str, admin_secret: str) -> bool:
+    """Check the signature first, then the expiry."""
+    payload, _, signature = token.rpartition(".")
+    if not payload or not _secrets_match(signature, _sign_session(admin_secret, payload)):
+        return False
+    return time.time() < int(payload.split(".", 1)[0])
 
 
 class LoginRateLimiter:
@@ -55,6 +77,7 @@ class LoginRateLimiter:
         self.max_attempts = max(1, max_attempts)
         self.window_seconds = max(1, window_seconds)
         self._attempts: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()  # sync routes and dependencies run in a thread pool
 
     def _prune_ip(self, client_ip: str, now: float) -> deque[float]:
         bucket = self._attempts.get(client_ip)
@@ -96,6 +119,20 @@ class LoginRateLimiter:
         """Clear failed attempts for client_ip after successful login."""
         self._attempts.pop(client_ip, None)
 
+    def register_attempt(self, client_ip: str, success: bool) -> int | None:
+        """Atomically check the limit and record the outcome of one credential check.
+
+        Returns Retry-After seconds when the IP is blocked (even if success is True).
+        """
+        with self._lock:
+            retry_after = self.is_limited(client_ip)
+            if retry_after is None:
+                if success:
+                    self.reset(client_ip)
+                else:
+                    self.record_failure(client_ip)
+            return retry_after
+
     def clear(self) -> None:
         """Reset all tracked IP buckets."""
         self._attempts.clear()
@@ -127,6 +164,21 @@ def _extract_bearer_token(request: Request) -> str | None:
     return None
 
 
+def _check_credential(request: Request, matches: bool) -> None:
+    """Apply the shared failed-attempt limit to a secret check (login and Bearer)."""
+    client_ip = request.client.host if request.client else "unknown"
+    retry_after = _get_rate_limiter(request).register_attempt(client_ip, matches)
+    if retry_after is not None:
+        raise APIError(
+            429,
+            "rate_limit_exceeded",
+            "Too many login attempts. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+    if not matches:
+        raise APIError(401, "authentication_error", "Invalid credentials.")
+
+
 def _check_csrf_origin(request: Request, settings: Settings) -> None:
     if request.method.upper() not in _MUTATING_METHODS:
         return
@@ -144,14 +196,12 @@ def require_admin(request: Request) -> str:
 
     bearer = _extract_bearer_token(request)
     if bearer is not None:
-        if bearer and secrets.compare_digest(bearer, settings.admin_secret):
-            return "admin"
-        raise APIError(401, "authentication_error", "Invalid credentials.")
+        _check_credential(request, _secrets_match(bearer, settings.admin_secret))
+        return "admin"
 
     cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
     if cookie_token:
-        expected = derive_session_token(settings.admin_secret)
-        if secrets.compare_digest(cookie_token, expected):
+        if verify_session_token(cookie_token, settings.admin_secret):
             _check_csrf_origin(request, settings)
             return "admin"
         raise APIError(401, "authentication_error", "Invalid or expired session.")
@@ -167,26 +217,12 @@ class LoginRequest(BaseModel):
 def admin_login(payload: LoginRequest, request: Request, response: Response) -> dict[str, bool]:
     """Authenticate admin with BURNER_ADMIN_SECRET and set HttpOnly session cookie."""
     settings = _get_request_settings(request)
-    limiter = _get_rate_limiter(request)
-    client_ip = request.client.host if request.client else "unknown"
+    _check_credential(request, _secrets_match(payload.secret, settings.admin_secret))
 
-    retry_after = limiter.is_limited(client_ip)
-    if retry_after is not None:
-        raise APIError(
-            429,
-            "rate_limit_exceeded",
-            "Too many login attempts. Please try again later.",
-            headers={"Retry-After": str(retry_after)},
-        )
-
-    if not secrets.compare_digest(payload.secret, settings.admin_secret):
-        limiter.record_failure(client_ip)
-        raise APIError(401, "authentication_error", "Invalid credentials.")
-
-    limiter.reset(client_ip)
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
-        value=derive_session_token(settings.admin_secret),
+        value=create_session_token(settings.admin_secret, settings.session_ttl_seconds),
+        max_age=settings.session_ttl_seconds,
         httponly=True,
         samesite="lax",
         secure=settings.cookie_secure,
