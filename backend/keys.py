@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import json
-import os
 import secrets
 import sqlite3
 import time
+from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
 from cryptography.fernet import Fernet, InvalidToken
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel, Field
 
+from auth import require_admin
+from config import get_settings
 from pricing import (
     PROVIDER_PRESETS,
     SUPPORTED_MODELS,
@@ -23,31 +25,19 @@ from pricing import (
     detect_provider_from_key,
 )
 
-router = APIRouter(prefix="/admin", tags=["admin"])
-
-BACKEND_DIR = Path(__file__).resolve().parent
+router = APIRouter(
+    prefix="/admin",
+    tags=["admin"],
+    dependencies=[Depends(require_admin)],
+)
 
 
 def _get_db_path() -> Path:
-    raw = os.getenv("DATABASE_PATH", "burner_keys.db").strip() or "burner_keys.db"
-    path = Path(raw)
-    if not path.is_absolute():
-        path = BACKEND_DIR / path
-    return path
+    return get_settings().db_path
 
 
 def _get_fernet() -> Fernet:
-    env_key = os.getenv("ENCRYPTION_KEY", "").strip()
-    if env_key:
-        return Fernet(env_key.encode("utf-8"))
-
-    secret_file = BACKEND_DIR / ".secret.key"
-    if secret_file.exists():
-        key_bytes = secret_file.read_text(encoding="utf-8").strip().encode("utf-8")
-    else:
-        key_bytes = Fernet.generate_key()
-        secret_file.write_text(key_bytes.decode("utf-8"), encoding="utf-8")
-    return Fernet(key_bytes)
+    return get_settings().fernet
 
 
 def encrypt_secret(raw_value: str) -> str:
@@ -61,7 +51,7 @@ def decrypt_secret(token: str) -> str:
         return _get_fernet().decrypt(token.encode("utf-8")).decode("utf-8")
     except InvalidToken as exc:
         raise RuntimeError(
-            "Master key could not be decrypted with current ENCRYPTION_KEY / .secret.key."
+            "Master key could not be decrypted with current BURNER_ENCRYPTION_KEY."
         ) from exc
 
 
@@ -85,7 +75,7 @@ def get_db() -> Iterator[sqlite3.Connection]:
 
 
 def _now_utc() -> datetime:
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def _mask_key(raw_key: str) -> str:
@@ -161,12 +151,11 @@ def init_db() -> None:
                 "ALTER TABLE burner_keys ADD COLUMN master_key_id INTEGER NOT NULL DEFAULT 1"
             )
 
+        settings = get_settings()
         existing_masters = conn.execute("SELECT COUNT(*) FROM master_keys").fetchone()[0]
-        if existing_masters == 0:
-            default_upstream = (
-                os.getenv("UPSTREAM_BASE_URL", "http://127.0.0.1:8001").strip().rstrip("/")
-            )
-            mock_secret = os.getenv("ANTHROPIC_API_KEY", "sk-mock-burner-key").strip()
+        if existing_masters == 0 and settings.enable_mock_vault:
+            default_upstream = settings.mock_upstream_url
+            mock_secret = "sk-mock-burner-key"
             conn.execute(
                 """
                 INSERT INTO master_keys (
@@ -191,7 +180,7 @@ def _compute_status(row: sqlite3.Row, now: datetime | None = None) -> str:
         return "revoked"
     expires_at = datetime.fromisoformat(row["expires_at"])
     if expires_at.tzinfo is None:
-        expires_at = expires_at.replace(tzinfo=timezone.utc)
+        expires_at = expires_at.replace(tzinfo=UTC)
     if current >= expires_at:
         return "expired"
     if float(row["spent_usd"]) >= float(row["budget_limit_usd"]):
@@ -280,7 +269,7 @@ def check_key(key: str, model: str) -> tuple[int | None, int | None, str | None]
 
         expires_at = datetime.fromisoformat(row["expires_at"])
         if expires_at.tzinfo is None:
-            expires_at = expires_at.replace(tzinfo=timezone.utc)
+            expires_at = expires_at.replace(tzinfo=UTC)
         if _now_utc() >= expires_at:
             msg = "Burner key has expired."
             _log_request(conn, row["id"], row["name"], model, 401, msg)
@@ -339,21 +328,20 @@ def get_upstream_target(key_id: int) -> dict[str, str]:
                 "SELECT provider, base_url, encrypted_api_key FROM master_keys ORDER BY id ASC LIMIT 1"
             ).fetchone()
 
+    settings = get_settings()
     if not row:
         return {
             "provider": "mock",
             "protocol": "mock",
-            "base_url": os.getenv("UPSTREAM_BASE_URL", "http://127.0.0.1:8001").strip().rstrip("/"),
-            "api_key": os.getenv("ANTHROPIC_API_KEY", "sk-mock-burner-key").strip(),
+            "base_url": settings.mock_upstream_url,
+            "api_key": "sk-mock-burner-key",
         }
 
     provider = row["provider"]
     preset = PROVIDER_PRESETS.get(provider, PROVIDER_PRESETS["custom"])
     base_url = row["base_url"].strip().rstrip("/")
     if provider == "mock":
-        env_upstream = os.getenv("UPSTREAM_BASE_URL", "").strip().rstrip("/")
-        if env_upstream:
-            base_url = env_upstream
+        base_url = settings.mock_upstream_url
 
     return {
         "provider": provider,
