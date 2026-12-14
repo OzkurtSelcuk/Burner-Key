@@ -15,6 +15,8 @@ ROOT_DIR = BACKEND_DIR.parent
 
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off", ""}
+# Published in .env.example, so anyone can guess it.
+_PLACEHOLDER_ADMIN_SECRET = "change-me-to-a-long-random-secret"
 
 
 class ConfigError(ValueError):
@@ -95,6 +97,8 @@ def load_settings(env: Mapping[str, str] | None = None) -> Settings:
     admin_secret = (source.get("BURNER_ADMIN_SECRET") or "").strip()
     if not admin_secret:
         raise ConfigError("BURNER_ADMIN_SECRET is required and cannot be empty.")
+    if admin_secret == _PLACEHOLDER_ADMIN_SECRET:
+        raise ConfigError("BURNER_ADMIN_SECRET is still the .env.example placeholder; change it.")
 
     encryption_key = (source.get("BURNER_ENCRYPTION_KEY") or "").strip()
     if not encryption_key:

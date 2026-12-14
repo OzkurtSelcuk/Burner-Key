@@ -43,6 +43,13 @@ def error_payload(code: str, message: str) -> dict[str, dict[str, str]]:
     return {"error": {"code": code, "message": message}}
 
 
+def _secrets_match(candidate: str, expected: str) -> bool:
+    """Constant-time comparison that also accepts non-ASCII input."""
+    return secrets.compare_digest(
+        candidate.encode("utf-8", "surrogatepass"), expected.encode("utf-8", "surrogatepass")
+    )
+
+
 def derive_session_token(admin_secret: str) -> str:
     """Derive deterministic session cookie token from admin secret via HMAC-SHA256."""
     return hmac.new(admin_secret.encode("utf-8"), _SESSION_PURPOSE, hashlib.sha256).hexdigest()
@@ -144,14 +151,14 @@ def require_admin(request: Request) -> str:
 
     bearer = _extract_bearer_token(request)
     if bearer is not None:
-        if bearer and secrets.compare_digest(bearer, settings.admin_secret):
+        if bearer and _secrets_match(bearer, settings.admin_secret):
             return "admin"
         raise APIError(401, "authentication_error", "Invalid credentials.")
 
     cookie_token = request.cookies.get(SESSION_COOKIE_NAME)
     if cookie_token:
         expected = derive_session_token(settings.admin_secret)
-        if secrets.compare_digest(cookie_token, expected):
+        if _secrets_match(cookie_token, expected):
             _check_csrf_origin(request, settings)
             return "admin"
         raise APIError(401, "authentication_error", "Invalid or expired session.")
@@ -179,7 +186,7 @@ def admin_login(payload: LoginRequest, request: Request, response: Response) -> 
             headers={"Retry-After": str(retry_after)},
         )
 
-    if not secrets.compare_digest(payload.secret, settings.admin_secret):
+    if not _secrets_match(payload.secret, settings.admin_secret):
         limiter.record_failure(client_ip)
         raise APIError(401, "authentication_error", "Invalid credentials.")
 

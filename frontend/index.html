@@ -31,6 +31,7 @@
       <span id="tunnelStatusText">http://127.0.0.1:8000</span>
     </button>
     <div class="spacer"></div>
+    <button id="logoutBtn" class="topbar-cell meta logout-cell" type="button" hidden>Çıkış</button>
     <div class="topbar-cell meta clock" id="clock">--:--:--</div>
     <div class="topbar-cell theme">
       <div class="seg" role="group" aria-label="Tema">
@@ -60,12 +61,25 @@
       aria-label="02/03 ile 04 arasındaki genişlik" aria-valuemin="43" aria-valuemax="75" hidden></div>
   </main>
 
+  <div id="loginGate" class="login-gate" role="dialog" aria-modal="true" aria-labelledby="loginTitle" hidden>
+    <form id="loginForm" class="login-box">
+      <h2 id="loginTitle">Yönetici Girişi</h2>
+      <label class="label" for="loginSecret">BURNER_ADMIN_SECRET</label>
+      <input id="loginSecret" class="input mono" type="password" autocomplete="current-password" required maxlength="512" />
+      <p id="loginError" class="login-error" role="alert" hidden></p>
+      <button class="login-submit" type="submit">Giriş yap</button>
+    </form>
+  </div>
+
   <script type="module">
     import { initDashboard } from "./dashboard.js";
     import { initSimulator } from "./simulator.js";
     import { initLayout } from "./layout.js";
+    import { requireLogin } from "./login.js";
 
     initLayout();
+    // Admin data is only requested once there is a session.
+    await requireLogin();
     initDashboard();
     initSimulator();
   </script>
